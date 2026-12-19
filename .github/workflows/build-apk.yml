@@ -1,204 +1,124 @@
-name: Build Android APK
-
+name: Build Debug APK
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
-
+  push:
+    branches: [main]
 permissions:
   contents: write
-
 jobs:
-  build-apk:
-    name: Build and Publish Android APK
+  build:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Temurin Java 17
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Verify Java environment
-        run: |
-          set -euo pipefail
-          echo "JAVA_HOME=${JAVA_HOME:-<unset>}"
-          java -version 2>&1
-          JAVA_VER_LINE="$(java -version 2>&1 | head -n 1)"
-          MAJOR="$(echo "$JAVA_VER_LINE" | sed -E 's/.*version "([0-9]+).*/\1/')"
-          if ! [[ "$MAJOR" =~ ^[0-9]+$ ]]; then
-            echo "::error::Could not detect Java major version from: $JAVA_VER_LINE"
-            exit 1
-          fi
-          echo "Detected Java major version: $MAJOR"
-          if [ "$MAJOR" -lt 17 ]; then
-            echo "::error::Java 17 or newer is required, found Java $MAJOR"
-            exit 1
-          fi
-
-      - name: Set up Python 3
-        uses: actions/setup-python@v5
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-
-      - name: Install Android build tools & ARM64 cross-compiler
+          python-version: "3.11"
+      - name: Install tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq aapt apksigner zipalign gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Clone antigravity-android
+        run: git clone --depth 1 https://github.com/werdio325-png/antigravity-android.git /tmp/ag
+      - name: Apply v4 Android 10 + ARMv8.0-A patches
         run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y aapt zipalign apksigner gcc-aarch64-linux-gnu file zip unzip gzip
-
-      - name: Fetch antigravity-android source
-        run: |
-          set -euo pipefail
-          rm -rf "$RUNNER_TEMP/agy-src"
-          git clone --depth 1 https://github.com/werdio325-png/antigravity-android.git "$RUNNER_TEMP/agy-src"
-
-      - name: Apply v3 fixes (pidfd + SIGILL SA_ONSTACK + log flush + perm fix)
-        env:
-          SRC: ${{ runner.temp }}/agy-src
-        run: |
-          set -euo pipefail
-          python3 - <<'PYEOF'
-          import os, json, re
-
-          root = os.environ["SRC"]
-
-          # 1. Android 10 pidfd_open (sys_434) SIGSYS fix
-          pidfd_path = os.path.join(root, "modules", "patches", "groups", "syscalls", "pidfd.py")
-          with open(pidfd_path, "w", encoding="utf-8") as f:
-              f.write(
-                  '"""pidfd.py - Bypass Android 10 seccomp SIGSYS on internal/syscall/unix.PidFDOpen (sys_434)."""\n'
-                  'import sys, os, struct\n'
-                  'from typing import Tuple, Dict, Any, List\n'
-                  'SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))\n'
-                  'PATCHES_ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))\n'
-                  'sys.path.insert(0, os.path.join(PATCHES_ROOT, "engine"))\n'
-                  'import elf_scanner\n'
-                  'import pclntab_scanner\n'
-                  'FUNC_NAME = "internal/syscall/unix.PidFDOpen"\n'
-                  'SYS_PIDFD_OPEN = 434\n'
-                  'ERRNO_ENOSYS = 38\n'
-                  'PREFIX = bytes.fromhex("fd2300d1e20301aae3031faae10300aa")\n'
-                  'SUFFIX = bytes.fromhex("420100b4")\n'
-                  'OLD_MOVZ = pclntab_scanner.encode_movz_x0(SYS_PIDFD_OPEN)\n'
-                  'PATCH_BYTES = struct.pack("<II", 0xD2800000 | (ERRNO_ENOSYS << 5) | 2, 0xD503201F)\n'
-                  'SEARCH_PAD = 0x400\n\n'
-                  'def _is_aarch64_bl(wb: bytes) -> bool:\n'
-                  '    return (struct.unpack("<I", wb)[0] & 0xFC000000) == 0x94000000\n\n'
-                  'def _find_sites(data: bytearray, ws: int, we: int) -> Tuple[List[int], List[int]]:\n'
-                  '    raw_sites, pat_sites = [], []\n'
-                  '    pos = ws\n'
-                  '    while True:\n'
-                  '        pos = data.find(PREFIX, pos, we)\n'
-                  '        if pos == -1:\n'
-                  '            break\n'
-                  '        site = pos + len(PREFIX)\n'
-                  '        if site + 12 <= we and data[site + 8:site + 12] == SUFFIX:\n'
-                  '            mid = bytes(data[site:site + 8])\n'
-                  '            if mid[:4] == OLD_MOVZ and _is_aarch64_bl(mid[4:8]):\n'
-                  '                raw_sites.append(site)\n'
-                  '            elif mid == PATCH_BYTES:\n'
-                  '                pat_sites.append(site)\n'
-                  '        pos += 4\n'
-                  '    return raw_sites, pat_sites\n\n'
-                  'def apply(data: bytearray, verify: bool = False, dry_run: bool = False, allow_missing: bool = False) -> Tuple[bool, Dict[str, Any]]:\n'
-                  '    bases = elf_scanner.find_elf_headers(data)\n'
-                  '    if not bases:\n'
-                  '        return False, {"name": "pidfd", "error": "no_elf_found"}\n'
-                  '    info: Dict[str, Any] = {"name": "pidfd", "patched_sites": [], "already_sites": []}\n'
-                  '    ok = True\n'
-                  '    for idx, base in enumerate(bases):\n'
-                  '        region_end = bases[idx + 1] if idx + 1 < len(bases) else len(data)\n'
-                  '        text = elf_scanner.get_text_section(data, base)\n'
-                  '        if text is None:\n'
-                  '            continue\n'
-                  '        text_off, _ = text\n'
-                  '        pcln = pclntab_scanner.find_pclntab(data, base, region_end)\n'
-                  '        if pcln is None:\n'
-                  '            continue\n'
-                  '        found = pclntab_scanner.find_function(data, pcln, FUNC_NAME)\n'
-                  '        if found is None:\n'
-                  '            if base == 0 and not allow_missing:\n'
-                  '                ok = False\n'
-                  '            continue\n'
-                  '        entry_off, size = found\n'
-                  '        if size <= 0:\n'
-                  '            ok = False\n'
-                  '            continue\n'
-                  '        ws = max(base, text_off + entry_off - SEARCH_PAD)\n'
-                  '        we = min(region_end, text_off + entry_off + size + SEARCH_PAD)\n'
-                  '        raw_sites, pat_sites = _find_sites(data, ws, we)\n'
-                  '        if len(raw_sites) == 1 and len(pat_sites) == 0:\n'
-                  '            site = raw_sites[0]\n'
-                  '            info["patched_sites"].append(hex(site))\n'
-                  '            if not verify and not dry_run:\n'
-                  '                data[site:site + len(PATCH_BYTES)] = PATCH_BYTES\n'
-                  '        elif len(raw_sites) == 0 and len(pat_sites) == 1:\n'
-                  '            info["already_sites"].append(hex(pat_sites[0]))\n'
-                  '        else:\n'
-                  '            ok = False\n'
-                  '    if verify:\n'
-                  '        v_ok = ok and len(info["already_sites"]) >= 1 and len(info["patched_sites"]) == 0\n'
-                  '        info["status"] = "verified" if v_ok else "unverified"\n'
-                  '        return v_ok, info\n'
-                  '    if dry_run:\n'
-                  '        info["status"] = "dry_run" if info["patched_sites"] else "already_patched"\n'
-                  '    else:\n'
-                  '        info["status"] = "patched" if info["patched_sites"] else "already_patched"\n'
-                  '    return ok, info\n'
-              )
-
-          pp = os.path.join(root, "modules", "patches", "pipeline.py")
+          python3 - <<'PY'
+          import os, re, glob
+          R = "/tmp/ag"
+          open(f"{R}/modules/patches/groups/syscalls/pidfd.py", "w").write('''"""pidfd.py - Disables pidfd_open (sys_434) with ENOSYS for Android 10."""
+          import os, sys, struct
+          ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+          sys.path.insert(0, os.path.join(ROOT, "engine"))
+          import elf_scanner, pclntab_scanner
+          FN = "internal/syscall/unix.PidFDOpen"
+          PF = bytes.fromhex("fd2300d1e20301aae3031faae10300aa")
+          SF = bytes.fromhex("420100b4")
+          OM = pclntab_scanner.encode_movz_x0(434)
+          PB = struct.pack("<II", 0xD2800000 | (38 << 5) | 2, 0xD503201F)
+          def _find(d, s, e):
+              raw, pat, p = [], [], s
+              while (p := d.find(PF, p, e)) != -1:
+                  st = p + len(PF)
+                  if st + 12 <= e and d[st + 8:st + 12] == SF:
+                      mid = bytes(d[st:st + 8])
+                      if mid[:4] == OM and (struct.unpack("<I", mid[4:8])[0] & 0xFC000000) == 0x94000000: raw.append(st)
+                      elif mid == PB: pat.append(st)
+                  p += 4
+              return raw, pat
+          def apply(data, verify=False, dry_run=False, allow_missing=False):
+              bases = elf_scanner.find_elf_headers(data)
+              if not bases: return False, {"name": "pidfd", "error": "no_elf_found"}
+              info, ok = {"name": "pidfd", "patched_sites": [], "already_sites": []}, True
+              for i, b in enumerate(bases):
+                  end = bases[i + 1] if i + 1 < len(bases) else len(data)
+                  t = elf_scanner.get_text_section(data, b)
+                  if not t: continue
+                  pc = pclntab_scanner.find_pclntab(data, b, end)
+                  if not pc: continue
+                  fn = pclntab_scanner.find_function(data, pc, FN)
+                  if not fn:
+                      if b == 0 and not allow_missing: ok = False
+                      continue
+                  eo, sz = fn
+                  if sz <= 0: ok = False; continue
+                  raw, pat = _find(data, max(b, t[0] + eo - 0x400), min(end, t[0] + eo + sz + 0x400))
+                  if len(raw) == 1 and not pat:
+                      info["patched_sites"].append(hex(raw[0]))
+                      if not verify and not dry_run: data[raw[0]:raw[0] + 8] = PB
+                  elif not raw and len(pat) == 1: info["already_sites"].append(hex(pat[0]))
+                  else: ok = False
+              if verify:
+                  v = ok and len(info["already_sites"]) >= 1 and not info["patched_sites"]
+                  info["status"] = "verified" if v else "unverified"
+                  return v, info
+              info["status"] = ("dry_run" if dry_run else "patched") if info["patched_sites"] else "already_patched"
+              return ok, info
+          ''')
+          open(f"{R}/modules/patches/groups/sigill/sigill_cpp.py", "w").write('''"""sigill_cpp.py - Neutralizes C++ direct svc #0 rt_sigaction(SIGILL=4)."""
+          PF = bytes.fromhex("80008052e2031faa030180520081c13dc8108052605b803d")
+          RAW, PAT = bytes.fromhex("010000d4"), bytes.fromhex("e0031faa")
+          def _fa(d, n):
+              o, p = [], 0
+              while (p := d.find(n, p)) != -1: o.append(p); p += 4
+              return o
+          def apply(data, verify=False, dry_run=False, allow_missing=False):
+              raw, pat = _fa(data, PF + RAW), _fa(data, PF + PAT)
+              info = {"name": "sigill_cpp", "raw": [hex(x) for x in raw], "patched": [hex(x) for x in pat]}
+              if not raw and not pat:
+                  info["status"] = "skipped_missing" if allow_missing else "missing_signature"
+                  return allow_missing, info
+              if len(raw) + len(pat) != 1:
+                  info["status"] = f"unexpected_count_{len(raw)+len(pat)}"; return False, info
+              if verify:
+                  ok = (not raw and len(pat) == 1)
+                  info["status"] = "verified" if ok else "unverified"; return ok, info
+              if not raw: info["status"] = "already_patched"; return True, info
+              if not dry_run: data[raw[0]+len(PF):raw[0]+len(PF)+4] = PAT; info["status"] = "patched"
+              else: info["status"] = "dry_run"
+              return True, info
+          ''')
+          pp = f"{R}/modules/patches/pipeline.py"
           s = open(pp).read()
-          if "import pidfd" not in s:
-              s = s.replace("import fchmodat\n", "import fchmodat\nimport pidfd\n", 1)
-              s = s.replace("    fchmodat,\n", "    fchmodat,\n    pidfd,\n", 1)
-              open(pp, "w").write(s)
-
-          mp = os.path.join(root, "modules", "patches", "spec", "patch_manifest.json")
-          m = json.load(open(mp))
-          for g in m["groups"]:
-              if g["name"] == "syscalls":
-                  g["description"] = "Android seccomp faccessat2/fchmodat2 retargeting and pidfd_open ENOSYS bypass"
-                  g["expected"]["pidfd_open"] = 2
-          json.dump(m, open(mp, "w"), indent=2)
-
-          tp = os.path.join(root, "modules", "patches", "tests", "test_full_pipeline.py")
-          ts = open(tp).read()
-          ts = ts.replace("f25135e4b4a2c4a8e4cb319dc36b13eb98fa4718fa80aaae5a7819935370ff27", "88c2403caade335afdc7f649757d1caa4d4ec9f21f2b6071987edc107545b9e3")
-          ts = ts.replace("abf5881f9983fbad00c1cdf903c81f84cf36b8a21364b3476f6d19568b528527", "133d003ec8fc86fee8786cbe268e9e37d8bd4d2141d7670a895e091b3f270bdb")
-          open(tp, "w").write(ts)
-
-          rp = os.path.join(root, "modules", "runner", "prepare_runtime.py")
-          rs = open(rp).read()
-          rs = re.sub(r'TARGET_SHA_FULL = "[0-9a-f]+"', 'TARGET_SHA_FULL = "88c2403caade335afdc7f649757d1caa4d4ec9f21f2b6071987edc107545b9e3"', rs)
-          rs = re.sub(r'TARGET_SHA_NO_BYPASS = "[0-9a-f]+"', 'TARGET_SHA_NO_BYPASS = "133d003ec8fc86fee8786cbe268e9e37d8bd4d2141d7670a895e091b3f270bdb"', rs)
-          open(rp, "w").write(rs)
-
-          pkg = os.path.join(root, "modules", "builder", "06_package.sh")
-          ps = open(pkg).read()
-          ps = ps.replace(
-              'zipfile.ZipFile(apk_path, "a", compression=zipfile.ZIP_DEFLATED)',
-              'zipfile.ZipFile(apk_path, "a", compression=zipfile.ZIP_DEFLATED, compresslevel=9)'
-          )
-          open(pkg, "w").write(ps)
-
-          # 2. CoreProcessSupervisor.java: join CoreStreamThread before reading log tail
-          cps_p = os.path.join(root, "app", "src", "main", "java", "com", "agy", "core", "CoreProcessSupervisor.java")
-          cps = open(cps_p).read()
-          assert "    private volatile Process process;" in cps
-          cps = cps.replace(
-              "    private volatile Process process;",
-              "    private volatile Process process;\n    private volatile Thread streamerRef;",
-              1
-          )
-          cps = cps.replace(
-              '                Thread streamer = new Thread(() -> streamLog(proc, streamWriter), "CoreStreamThread");\n                streamer.setDaemon(true);\n                streamer.start();',
+          s = s.replace("import fchmodat\n", "import fchmodat\nimport pidfd\n", 1)
+          s = s.replace("import sigill_handler\n", "import sigill_handler\nimport sigill_cpp\n", 1)
+          s = s.replace("    fchmodat,\n", "    fchmodat,\n    pidfd,\n", 1)
+          s = s.replace("    sigill_handler,\n", "    sigill_handler,\n    sigill_cpp,\n", 1)
+          open(pp, "w").write(s)
+          mp = f"{R}/modules/patches/spec/patch_manifest.json"
+          open(mp, "w").write(open(mp).read().replace('"fchmodat2": 1', '"fchmodat2": 1,\n        "pidfd_open": 2', 1))
+          SF = "170d152ccb768b9962136d46f6e470acf87b4fa74851f2994772b4f4fae1fbf3"
+          SN = "13d77f0d449169a4ef4592355641cd0131298cf51818490625f3daf3e9f2a400"
+          for f, k1, k2 in [
+              (f"{R}/modules/patches/tests/test_full_pipeline.py", "EXPECTED_FINAL_SHA", "EXPECTED_NO_GATES_SHA"),
+              (f"{R}/modules/runner/prepare_runtime.py", "TARGET_SHA_FULL", "TARGET_SHA_NO_BYPASS"),
+          ]:
+              s = open(f).read()
+              s = re.sub(rf'{k1} = "[0-9a-f]{{64}}"', f'{k1} = "{SF}"', s)
+              s = re.sub(rf'{k2} = "[0-9a-f]{{64}}"', f'{k2} = "{SN}"', s)
+              open(f, "w").write(s)
+          p6 = glob.glob(f"{R}/modules/builder/**/06_package.sh", recursive=True)[0]
+          open(p6, "w").write(open(p6).read().replace('zipfile.ZipFile(      '                Thread streamer = new Thread(() -> streamLog(proc, streamWriter), "CoreStreamThread");\n                streamer.setDaemon(true);\n                streamer.start();',
               '                Thread streamer = new Thread(() -> streamLog(proc, streamWriter), "CoreStreamThread");\n                streamer.setDaemon(true);\n                streamerRef = streamer;\n                streamer.start();',
               1
           )
