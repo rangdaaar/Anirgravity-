@@ -1,0 +1,172 @@
+name: Build Android APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build and Publish Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Verify Java environment
+        run: |
+          set -euo pipefail
+          echo "JAVA_HOME=${JAVA_HOME:-<unset>}"
+          java -version 2>&1
+          JAVA_VER_LINE="$(java -version 2>&1 | head -n 1)"
+          MAJOR="$(echo "$JAVA_VER_LINE" | sed -E 's/.*version "([0-9]+).*/\1/')"
+          if ! [[ "$MAJOR" =~ ^[0-9]+$ ]]; then
+            echo "::error::Could not detect Java major version from: $JAVA_VER_LINE"
+            exit 1
+          fi
+          echo "Detected Java major version: $MAJOR"
+          if [ "$MAJOR" -lt 17 ]; then
+            echo "::error::Java 17 or newer is required, found Java $MAJOR"
+            exit 1
+          fi
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Android build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y aapt zipalign apksigner file zip unzip gzip
+
+      - name: Verify core patches (incl. Android 10 pidfd fix)
+        run: |
+          set -euo pipefail
+          bash modules/patches/tests/run_all.sh
+
+      - name: Build Android APK
+        id: build_apk
+        run: |
+          set -euo pipefail
+          bash build.sh
+
+      - name: Verify built APK
+        id: verify_apk
+        run: |
+          set -euo pipefail
+          APK_PATH="dist/antigravity.apk"
+          if [ ! -f "$APK_PATH" ] || [ ! -s "$APK_PATH" ]; then
+            echo "::error::Expected APK not found or empty: $APK_PATH"
+            find dist -maxdepth 2 -name "*.apk" 2>/dev/null || true
+            exit 1
+          fi
+          ls -lh "$APK_PATH"
+
+      - name: Prepare APK release asset
+        id: prepare_asset
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$(mktemp -d)"
+          ASSET_PATH="$STAGE_DIR/app-debug.apk"
+          cp "dist/antigravity.apk" "$ASSET_PATH"
+          test -f "$ASSET_PATH" && test -s "$ASSET_PATH"
+          echo "asset_path=$ASSET_PATH" >> "$GITHUB_OUTPUT"
+          echo "asset_name=app-debug.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: ${{ steps.prepare_asset.outputs.asset_path }}
+          if-no-files-found: error
+
+      - name: Publish APK to GitHub Releases
+        id: publish_release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_PATH: ${{ steps.prepare_asset.outputs.asset_path }}
+        run: |
+          set -euo pipefail
+          gh --version
+          test -f "$ASSET_PATH"
+          test -s "$ASSET_PATH"
+          [[ "$ASSET_PATH" == */app-debug.apk ]]
+
+          TAG="debug-apk-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          TITLE="Debug APK Build #${GITHUB_RUN_NUMBER}"
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<EOF
+          Automatically generated Android ARM64 debug APK built by GitHub Actions.
+
+          - Run number: ${GITHUB_RUN_NUMBER}
+          - Run attempt: ${GITHUB_RUN_ATTEMPT}
+          - Source commit: ${GITHUB_SHA}
+          - Includes Android 10 pidfd_open (sys_434) SIGSYS fix
+          - Default UI: Android mobile layout
+          - Intended for testing (not a Play Store production release)
+          - Signed with repository debug keystore
+          EOF
+
+          gh release create "$TAG" "$ASSET_PATH" \
+            --target "$GITHUB_SHA" \
+            --title "$TITLE" \
+            --notes-file "$NOTES_FILE" \
+            --latest
+
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release_title=$TITLE" >> "$GITHUB_OUTPUT"
+
+      - name: Report APK download result
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFY_OUTCOME: ${{ steps.verify_apk.outcome }}
+          RELEASE_OUTCOME: ${{ steps.publish_release.outcome }}
+          RELEASE_TAG: ${{ steps.publish_release.outputs.release_tag }}
+          RELEASE_TITLE: ${{ steps.publish_release.outputs.release_title }}
+        run: |
+          set -euo pipefail
+          if [ "$VERIFY_OUTCOME" != "success" ]; then
+            echo "::error::APK build or verification failed; release was not published."
+            exit 0
+          fi
+          if [ "$RELEASE_OUTCOME" = "success" ]; then
+            DIRECT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/app-debug.apk"
+            RELEASE_URL="$(gh release view "$RELEASE_TAG" --json url -q .url)"
+            echo "Release Tag: $RELEASE_TAG"
+            echo "Release Title: $RELEASE_TITLE"
+            echo "Release URL: $RELEASE_URL"
+            echo "APK Filename: app-debug.apk"
+            echo "DIRECT APK DOWNLOAD: $DIRECT_URL"
+            {
+              echo "### DIRECT APK DOWNLOAD"
+              echo ""
+              echo "$DIRECT_URL"
+              echo ""
+              echo "- **Release Tag:** \`$RELEASE_TAG\`"
+              echo "- **Release Title:** $RELEASE_TITLE"
+              echo "- **Release Page:** $RELEASE_URL"
+              echo "- **Backup Artifact:** \`app-debug-apk\` (Actions tab)"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::Release publishing failed. APK build succeeded and Actions artifact 'app-debug-apk' remains available."
+            {
+              echo "### Release publishing failed"
+              echo ""
+              echo "The APK build succeeded and backup artifact \`app-debug-apk\` remains available in the Actions tab."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
