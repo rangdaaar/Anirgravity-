@@ -386,4 +386,69 @@ jobs:
         with:
           name: app-debug-apk
           path: ${{ steps.prepare_asset.outputs.asset_path }}
-          if-no-files-found
+          if-no-files-found: error
+
+      - name: Publish APK to GitHub Releases
+        id: publish_release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_PATH: ${{ steps.prepare_asset.outputs.asset_path }}
+        run: |
+          set -euo pipefail
+          gh --version
+          test -f "$ASSET_PATH" && test -s "$ASSET_PATH"
+          [[ "$ASSET_PATH" == */app-debug.apk ]]
+
+          TAG="debug-apk-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          TITLE="Debug APK Build #${GITHUB_RUN_NUMBER}"
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<EOF
+          Automatically generated Android ARM64 APK (v3) built by GitHub Actions.
+
+          - Run number: ${GITHUB_RUN_NUMBER}
+          - Run attempt: ${GITHUB_RUN_ATTEMPT}
+          - Source commit: ${GITHUB_SHA}
+          - Fixes: Android 10 pidfd_open SIGSYS, SA_ONSTACK SIGILL handler + last_sigill.txt, CoreStreamThread log flush, storage permission asked once
+          - Signed with debug keystore (for testing, not Play Store)
+          EOF
+
+          gh release create "$TAG" "$ASSET_PATH" \
+            --target "$GITHUB_SHA" \
+            --title "$TITLE" \
+            --notes-file "$NOTES_FILE" \
+            --latest
+
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release_title=$TITLE" >> "$GITHUB_OUTPUT"
+
+      - name: Report APK download result
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFY_OUTCOME: ${{ steps.verify_apk.outcome }}
+          RELEASE_OUTCOME: ${{ steps.publish_release.outcome }}
+          RELEASE_TAG: ${{ steps.publish_release.outputs.release_tag }}
+          RELEASE_TITLE: ${{ steps.publish_release.outputs.release_title }}
+        run: |
+          set -euo pipefail
+          if [ "$VERIFY_OUTCOME" != "success" ]; then
+            echo "::error::APK build or verification failed; release was not published."
+            exit 0
+          fi
+          if [ "$RELEASE_OUTCOME" = "success" ]; then
+            DIRECT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/app-debug.apk"
+            RELEASE_URL="$(gh release view "$RELEASE_TAG" --json url -q .url)"
+            echo "DIRECT APK DOWNLOAD: $DIRECT_URL"
+            {
+              echo "### DIRECT APK DOWNLOAD"
+              echo ""
+              echo "$DIRECT_URL"
+              echo ""
+              echo "- **Release Tag:** \`$RELEASE_TAG\`"
+              echo "- **Release Page:** $RELEASE_URL"
+              echo "- **Backup Artifact:** \`app-debug-apk\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::Release failed. Backup artifact 'app-debug-apk' is available."
+          fi
