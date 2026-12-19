@@ -46,11 +46,11 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install Android build tools
+      - name: Install Android build tools & ARM64 cross-compiler
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y aapt zipalign apksigner file zip unzip gzip
+          sudo apt-get install -y aapt zipalign apksigner gcc-aarch64-linux-gnu file zip unzip gzip
 
       - name: Fetch antigravity-android source
         run: |
@@ -58,7 +58,7 @@ jobs:
           rm -rf "$RUNNER_TEMP/agy-src"
           git clone --depth 1 https://github.com/werdio325-png/antigravity-android.git "$RUNNER_TEMP/agy-src"
 
-      - name: Apply Android 10 pidfd fix and APK size optimization
+      - name: Apply v3 fixes (pidfd + SIGILL SA_ONSTACK + log flush + perm fix)
         env:
           SRC: ${{ runner.temp }}/agy-src
         run: |
@@ -68,91 +68,90 @@ jobs:
 
           root = os.environ["SRC"]
 
+          # 1. Android 10 pidfd_open (sys_434) SIGSYS fix
           pidfd_path = os.path.join(root, "modules", "patches", "groups", "syscalls", "pidfd.py")
           with open(pidfd_path, "w", encoding="utf-8") as f:
-              f.write('''"""pidfd.py - Bypass Android 10 seccomp SIGSYS on internal/syscall/unix.PidFDOpen (sys_434)."""
-          import sys, os, struct
-          from typing import Tuple, Dict, Any, List
-          SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-          PATCHES_ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
-          sys.path.insert(0, os.path.join(PATCHES_ROOT, "engine"))
-          import elf_scanner
-          import pclntab_scanner
-          FUNC_NAME = "internal/syscall/unix.PidFDOpen"
-          SYS_PIDFD_OPEN = 434
-          ERRNO_ENOSYS = 38
-          PREFIX = bytes.fromhex("fd2300d1e20301aae3031faae10300aa")
-          SUFFIX = bytes.fromhex("420100b4")
-          OLD_MOVZ = pclntab_scanner.encode_movz_x0(SYS_PIDFD_OPEN)
-          PATCH_BYTES = struct.pack("<II", 0xD2800000 | (ERRNO_ENOSYS << 5) | 2, 0xD503201F)
-          SEARCH_PAD = 0x400
-
-          def _is_aarch64_bl(word_bytes: bytes) -> bool:
-              return (struct.unpack("<I", word_bytes)[0] & 0xFC000000) == 0x94000000
-
-          def _find_sites(data: bytearray, win_start: int, win_end: int) -> Tuple[List[int], List[int]]:
-              raw_sites, pat_sites = [], []
-              pos = win_start
-              while True:
-                  pos = data.find(PREFIX, pos, win_end)
-                  if pos == -1:
-                      break
-                  site = pos + len(PREFIX)
-                  if site + 12 <= win_end and data[site + 8:site + 12] == SUFFIX:
-                      mid = bytes(data[site:site + 8])
-                      if mid[:4] == OLD_MOVZ and _is_aarch64_bl(mid[4:8]):
-                          raw_sites.append(site)
-                      elif mid == PATCH_BYTES:
-                          pat_sites.append(site)
-                  pos += 4
-              return raw_sites, pat_sites
-
-          def apply(data: bytearray, verify: bool = False, dry_run: bool = False, allow_missing: bool = False) -> Tuple[bool, Dict[str, Any]]:
-              bases = elf_scanner.find_elf_headers(data)
-              if not bases:
-                  return False, {"name": "pidfd", "error": "no_elf_found"}
-              info: Dict[str, Any] = {"name": "pidfd", "patched_sites": [], "already_sites": []}
-              ok = True
-              for idx, base in enumerate(bases):
-                  region_end = bases[idx + 1] if idx + 1 < len(bases) else len(data)
-                  text = elf_scanner.get_text_section(data, base)
-                  if text is None:
-                      continue
-                  text_off, _ = text
-                  pcln = pclntab_scanner.find_pclntab(data, base, region_end)
-                  if pcln is None:
-                      continue
-                  found = pclntab_scanner.find_function(data, pcln, FUNC_NAME)
-                  if found is None:
-                      if base == 0 and not allow_missing:
-                          ok = False
-                      continue
-                  entry_off, size = found
-                  if size <= 0:
-                      ok = False
-                      continue
-                  ws = max(base, text_off + entry_off - SEARCH_PAD)
-                  we = min(region_end, text_off + entry_off + size + SEARCH_PAD)
-                  raw_sites, pat_sites = _find_sites(data, ws, we)
-                  if len(raw_sites) == 1 and len(pat_sites) == 0:
-                      site = raw_sites[0]
-                      info["patched_sites"].append(hex(site))
-                      if not verify and not dry_run:
-                          data[site:site + len(PATCH_BYTES)] = PATCH_BYTES
-                  elif len(raw_sites) == 0 and len(pat_sites) == 1:
-                      info["already_sites"].append(hex(pat_sites[0]))
-                  else:
-                      ok = False
-              if verify:
-                  v_ok = ok and len(info["already_sites"]) >= 1 and len(info["patched_sites"]) == 0
-                  info["status"] = "verified" if v_ok else "unverified"
-                  return v_ok, info
-              if dry_run:
-                  info["status"] = "dry_run" if info["patched_sites"] else "already_patched"
-              else:
-                  info["status"] = "patched" if info["patched_sites"] else "already_patched"
-              return ok, info
-          ''')
+              f.write(
+                  '"""pidfd.py - Bypass Android 10 seccomp SIGSYS on internal/syscall/unix.PidFDOpen (sys_434)."""\n'
+                  'import sys, os, struct\n'
+                  'from typing import Tuple, Dict, Any, List\n'
+                  'SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))\n'
+                  'PATCHES_ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))\n'
+                  'sys.path.insert(0, os.path.join(PATCHES_ROOT, "engine"))\n'
+                  'import elf_scanner\n'
+                  'import pclntab_scanner\n'
+                  'FUNC_NAME = "internal/syscall/unix.PidFDOpen"\n'
+                  'SYS_PIDFD_OPEN = 434\n'
+                  'ERRNO_ENOSYS = 38\n'
+                  'PREFIX = bytes.fromhex("fd2300d1e20301aae3031faae10300aa")\n'
+                  'SUFFIX = bytes.fromhex("420100b4")\n'
+                  'OLD_MOVZ = pclntab_scanner.encode_movz_x0(SYS_PIDFD_OPEN)\n'
+                  'PATCH_BYTES = struct.pack("<II", 0xD2800000 | (ERRNO_ENOSYS << 5) | 2, 0xD503201F)\n'
+                  'SEARCH_PAD = 0x400\n\n'
+                  'def _is_aarch64_bl(wb: bytes) -> bool:\n'
+                  '    return (struct.unpack("<I", wb)[0] & 0xFC000000) == 0x94000000\n\n'
+                  'def _find_sites(data: bytearray, ws: int, we: int) -> Tuple[List[int], List[int]]:\n'
+                  '    raw_sites, pat_sites = [], []\n'
+                  '    pos = ws\n'
+                  '    while True:\n'
+                  '        pos = data.find(PREFIX, pos, we)\n'
+                  '        if pos == -1:\n'
+                  '            break\n'
+                  '        site = pos + len(PREFIX)\n'
+                  '        if site + 12 <= we and data[site + 8:site + 12] == SUFFIX:\n'
+                  '            mid = bytes(data[site:site + 8])\n'
+                  '            if mid[:4] == OLD_MOVZ and _is_aarch64_bl(mid[4:8]):\n'
+                  '                raw_sites.append(site)\n'
+                  '            elif mid == PATCH_BYTES:\n'
+                  '                pat_sites.append(site)\n'
+                  '        pos += 4\n'
+                  '    return raw_sites, pat_sites\n\n'
+                  'def apply(data: bytearray, verify: bool = False, dry_run: bool = False, allow_missing: bool = False) -> Tuple[bool, Dict[str, Any]]:\n'
+                  '    bases = elf_scanner.find_elf_headers(data)\n'
+                  '    if not bases:\n'
+                  '        return False, {"name": "pidfd", "error": "no_elf_found"}\n'
+                  '    info: Dict[str, Any] = {"name": "pidfd", "patched_sites": [], "already_sites": []}\n'
+                  '    ok = True\n'
+                  '    for idx, base in enumerate(bases):\n'
+                  '        region_end = bases[idx + 1] if idx + 1 < len(bases) else len(data)\n'
+                  '        text = elf_scanner.get_text_section(data, base)\n'
+                  '        if text is None:\n'
+                  '            continue\n'
+                  '        text_off, _ = text\n'
+                  '        pcln = pclntab_scanner.find_pclntab(data, base, region_end)\n'
+                  '        if pcln is None:\n'
+                  '            continue\n'
+                  '        found = pclntab_scanner.find_function(data, pcln, FUNC_NAME)\n'
+                  '        if found is None:\n'
+                  '            if base == 0 and not allow_missing:\n'
+                  '                ok = False\n'
+                  '            continue\n'
+                  '        entry_off, size = found\n'
+                  '        if size <= 0:\n'
+                  '            ok = False\n'
+                  '            continue\n'
+                  '        ws = max(base, text_off + entry_off - SEARCH_PAD)\n'
+                  '        we = min(region_end, text_off + entry_off + size + SEARCH_PAD)\n'
+                  '        raw_sites, pat_sites = _find_sites(data, ws, we)\n'
+                  '        if len(raw_sites) == 1 and len(pat_sites) == 0:\n'
+                  '            site = raw_sites[0]\n'
+                  '            info["patched_sites"].append(hex(site))\n'
+                  '            if not verify and not dry_run:\n'
+                  '                data[site:site + len(PATCH_BYTES)] = PATCH_BYTES\n'
+                  '        elif len(raw_sites) == 0 and len(pat_sites) == 1:\n'
+                  '            info["already_sites"].append(hex(pat_sites[0]))\n'
+                  '        else:\n'
+                  '            ok = False\n'
+                  '    if verify:\n'
+                  '        v_ok = ok and len(info["already_sites"]) >= 1 and len(info["patched_sites"]) == 0\n'
+                  '        info["status"] = "verified" if v_ok else "unverified"\n'
+                  '        return v_ok, info\n'
+                  '    if dry_run:\n'
+                  '        info["status"] = "dry_run" if info["patched_sites"] else "already_patched"\n'
+                  '    else:\n'
+                  '        info["status"] = "patched" if info["patched_sites"] else "already_patched"\n'
+                  '    return ok, info\n'
+              )
 
           pp = os.path.join(root, "modules", "patches", "pipeline.py")
           s = open(pp).read()
@@ -188,8 +187,163 @@ jobs:
               'zipfile.ZipFile(apk_path, "a", compression=zipfile.ZIP_DEFLATED, compresslevel=9)'
           )
           open(pkg, "w").write(ps)
-          print("[OK] All patches applied!")
+
+          # 2. CoreProcessSupervisor.java: join CoreStreamThread before reading log tail
+          cps_p = os.path.join(root, "app", "src", "main", "java", "com", "agy", "core", "CoreProcessSupervisor.java")
+          cps = open(cps_p).read()
+          assert "    private volatile Process process;" in cps
+          cps = cps.replace(
+              "    private volatile Process process;",
+              "    private volatile Process process;\n    private volatile Thread streamerRef;",
+              1
+          )
+          cps = cps.replace(
+              '                Thread streamer = new Thread(() -> streamLog(proc, streamWriter), "CoreStreamThread");\n                streamer.setDaemon(true);\n                streamer.start();',
+              '                Thread streamer = new Thread(() -> streamLog(proc, streamWriter), "CoreStreamThread");\n                streamer.setDaemon(true);\n                streamerRef = streamer;\n                streamer.start();',
+              1
+          )
+          cps = cps.replace(
+              '                try {\n                    proc.waitFor();\n                } catch (InterruptedException ie) {\n                    Thread.currentThread().interrupt();\n                }',
+              '                try {\n                    proc.waitFor();\n                } catch (InterruptedException ie) {\n                    Thread.currentThread().interrupt();\n                }\n                try {\n                    streamer.join(1500);\n                } catch (InterruptedException ignored) {\n                }',
+              1
+          )
+          cps = cps.replace(
+              '                ProcessUtils.sleep(200);\n                String lastLogs = getLastLinesFromLog(appContext.getFilesDir(), 10);',
+              '                Thread s = streamerRef;\n                if (s != null) {\n                    try {\n                        s.join(1500);\n                    } catch (InterruptedException ignored) {\n                    }\n                }\n                ProcessUtils.sleep(200);\n                String lastLogs = getLastLinesFromLog(appContext.getFilesDir(), 15);',
+              1
+          )
+          open(cps_p, "w").write(cps)
+
+          # 3. LogExporter.java: show logs/last_sigill.txt in diagnostics
+          le_p = os.path.join(root, "app", "src", "main", "java", "com", "agy", "ui", "splash", "LogExporter.java")
+          le = open(le_p).read()
+          le_old = '        sb.append("\\n=== Core Log (files/logs/core.log) ===\\n");'
+          le_new = (
+              '        if (context != null) {\n'
+              '            File sigillFile = new File(context.getFilesDir(), "logs/last_sigill.txt");\n'
+              '            if (sigillFile.isFile() && sigillFile.length() > 0) {\n'
+              '                sb.append("\\n=== Last SIGILL (files/logs/last_sigill.txt) ===\\n");\n'
+              '                try (FileInputStream sfis = new FileInputStream(sigillFile)) {\n'
+              '                    byte[] sbuf = new byte[(int) Math.min(sigillFile.length(), 4096)];\n'
+              '                    int sn = sfis.read(sbuf);\n'
+              '                    if (sn > 0) {\n'
+              '                        sb.append(new String(sbuf, 0, sn, UTF8));\n'
+              '                    }\n'
+              '                } catch (Exception ignored) {\n'
+              '                }\n'
+              '            }\n'
+              '        }\n'
+              '        sb.append("\\n=== Core Log (files/logs/core.log) ===\\n");'
+          )
+          assert le_old in le
+          open(le_p, "w").write(le.replace(le_old, le_new, 1))
+
+          # 4. MainActivity.java: ask Android Storage permission at most once
+          ma_p = os.path.join(root, "app", "src", "main", "java", "com", "agy", "ui", "MainActivity.java")
+          ma = open(ma_p).read()
+          ma_old = "    private void requestStoragePermissions() {"
+          ma_new = (
+              '    private void requestStoragePermissions() {\n'
+              '        android.content.SharedPreferences prefs = getSharedPreferences("agy_prefs", MODE_PRIVATE);\n'
+              '        if (prefs.getBoolean("storage_perm_asked", false)) {\n'
+              '            return;\n'
+              '        }\n'
+              '        prefs.edit().putBoolean("storage_perm_asked", true).apply();'
+          )
+          assert ma_old in ma
+          open(ma_p, "w").write(ma.replace(ma_old, ma_new, 1))
+
+          # 5. liblse_compat.c: SA_ONSTACK + raw SIG_DFL + hint NOPs + last_sigill.txt + fsync(2)
+          lc_p = os.path.join(root, "env", "liblse_compat", "liblse_compat.c")
+          lc = open(lc_p).read()
+          assert "#include <dlfcn.h>" in lc
+          lc = lc.replace("#include <dlfcn.h>", "#include <dlfcn.h>\n#include <fcntl.h>", 1)
+          assert "ksa.sa_flags = SA_SIGINFO | SA_NODEFER;" in lc
+          lc = lc.replace(
+              "ksa.sa_flags = SA_SIGINFO | SA_NODEFER;",
+              "ksa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;",
+              1
+          )
+          lc = lc.replace(
+              '[lse_compat] SUCCESS: SIGILL handler active in Linux kernel\\n',
+              '[lse_compat] SUCCESS: SIGILL handler active (SA_ONSTACK + v3)\\n',
+              1
+          )
+          old_sig_call = "    if (emulate_lse(uc, insn) || emulate_dotprod(uc, insn) || emulate_rdm(uc, insn) || emulate_fcma(uc, insn)) {"
+          new_sig_call = (
+              "    if (insn == 0xD50330FFU || insn == 0xD503221FU || insn == 0xD503229FU ||\n"
+              "        insn == 0xD503233FU || insn == 0xD50323BFU || insn == 0xD50320FFU ||\n"
+              "        (insn & 0xFFFFFF3FU) == 0xD503241FU) {\n"
+              "        uc->uc_mcontext.pc += 4;\n"
+              "        return;\n"
+              "    }\n"
+              "    if (emulate_lse(uc, insn) || emulate_dotprod(uc, insn) || emulate_rdm(uc, insn) || emulate_fcma(uc, insn)) {"
+          )
+          assert old_sig_call in lc
+          lc = lc.replace(old_sig_call, new_sig_call, 1)
+          old_fatal = (
+              '    log_raw("[lse_compat] FATAL: unhandled SIGILL at PC=");\n'
+              '    log_hex((uint64_t)pc);\n'
+              '    log_raw(" INSN=");\n'
+              '    log_hex((uint64_t)insn);\n'
+              '    log_raw("\\n");'
+          )
+          new_fatal = (
+              old_fatal + "\n"
+              "    fsync(2);\n"
+              "    {\n"
+              '        int sfd = open("logs/last_sigill.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);\n'
+              "        if (sfd >= 0) {\n"
+              '            const char *hdr = "[lse_compat] FATAL: unhandled SIGILL PC=";\n'
+              '            const char *mid = " INSN=";\n'
+              "            char pbuf[18], ibuf[18];\n"
+              "            pbuf[0] = '0'; pbuf[1] = 'x';\n"
+              "            ibuf[0] = '0'; ibuf[1] = 'x';\n"
+              "            for (int i = 15; i >= 0; i--) {\n"
+              "                int pn = (int)((((uint64_t)pc) >> (i * 4)) & 0xF);\n"
+              "                int in = (int)((((uint64_t)insn) >> (i * 4)) & 0xF);\n"
+              "                pbuf[2 + (15 - i)] = (char)((pn < 10) ? ('0' + pn) : ('a' + pn - 10));\n"
+              "                ibuf[2 + (15 - i)] = (char)((in < 10) ? ('0' + in) : ('a' + in - 10));\n"
+              "            }\n"
+              "            ssize_t r;\n"
+              "            r = write(sfd, hdr, strlen(hdr)); (void)r;\n"
+              "            r = write(sfd, pbuf, 18); (void)r;\n"
+              "            r = write(sfd, mid, strlen(mid)); (void)r;\n"
+              "            r = write(sfd, ibuf, 18); (void)r;\n"
+              '            r = write(sfd, "\\n", 1); (void)r;\n'
+              "            fsync(sfd);\n"
+              "            close(sfd);\n"
+              "        }\n"
+              "    }"
+          )
+          assert old_fatal in lc
+          lc = lc.replace(old_fatal, new_fatal, 1)
+          old_dfl = "    signal(SIGILL, SIG_DFL);\n    raise(SIGILL);"
+          new_dfl = (
+              "    {\n"
+              "        struct kernel_sigaction dfl;\n"
+              "        memset(&dfl, 0, sizeof(dfl));\n"
+              "        dfl.k_handler = (void (*)(int, siginfo_t *, void *))SIG_DFL;\n"
+              "        raw_rt_sigaction(SIGILL, &dfl, NULL);\n"
+              "    }\n"
+              "    return;"
+          )
+          assert old_dfl in lc
+          lc = lc.replace(old_dfl, new_dfl, 1)
+          open(lc_p, "w").write(lc)
+          print("[OK] ALL 5 v3 PATCHES APPLIED!")
           PYEOF
+
+      - name: Rebuild liblse_compat.so (ARMv8.0-A)
+        working-directory: ${{ runner.temp }}/agy-src
+        run: |
+          set -euo pipefail
+          aarch64-linux-gnu-gcc -march=armv8-a -moutline-atomics -O2 -Wall -fPIC -shared \
+            env/liblse_compat/liblse_compat.c \
+            -o modules/core/glibc/liblse_compat.so \
+            -ldl
+          file modules/core/glibc/liblse_compat.so
+          ls -lh modules/core/glibc/liblse_compat.so
 
       - name: Verify core patches (incl. Android 10 pidfd fix)
         working-directory: ${{ runner.temp }}/agy-src
@@ -212,7 +366,6 @@ jobs:
           APK_PATH="dist/antigravity.apk"
           if [ ! -f "$APK_PATH" ] || [ ! -s "$APK_PATH" ]; then
             echo "::error::Expected APK not found or empty: $APK_PATH"
-            find dist -maxdepth 2 -name "*.apk" 2>/dev/null || true
             exit 1
           fi
           ls -lh "$APK_PATH"
@@ -233,71 +386,4 @@ jobs:
         with:
           name: app-debug-apk
           path: ${{ steps.prepare_asset.outputs.asset_path }}
-          if-no-files-found: error
-
-      - name: Publish APK to GitHub Releases
-        id: publish_release
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ASSET_PATH: ${{ steps.prepare_asset.outputs.asset_path }}
-        run: |
-          set -euo pipefail
-          gh --version
-          test -f "$ASSET_PATH" && test -s "$ASSET_PATH"
-          [[ "$ASSET_PATH" == */app-debug.apk ]]
-
-          TAG="debug-apk-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
-          TITLE="Debug APK Build #${GITHUB_RUN_NUMBER}"
-          NOTES_FILE="$(mktemp)"
-          cat > "$NOTES_FILE" <<EOF
-          Automatically generated Android ARM64 APK built by GitHub Actions.
-
-          - Run number: ${GITHUB_RUN_NUMBER}
-          - Run attempt: ${GITHUB_RUN_ATTEMPT}
-          - Source commit: ${GITHUB_SHA}
-          - Includes Android 10 pidfd_open (sys_434) SIGSYS fix
-          - Default UI: Android mobile layout
-          - APK compression: max deflate (level 9)
-          - Signed with debug keystore (for testing, not Play Store)
-          EOF
-
-          gh release create "$TAG" "$ASSET_PATH" \
-            --target "$GITHUB_SHA" \
-            --title "$TITLE" \
-            --notes-file "$NOTES_FILE" \
-            --latest
-
-          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "release_title=$TITLE" >> "$GITHUB_OUTPUT"
-
-      - name: Report APK download result
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERIFY_OUTCOME: ${{ steps.verify_apk.outcome }}
-          RELEASE_OUTCOME: ${{ steps.publish_release.outcome }}
-          RELEASE_TAG: ${{ steps.publish_release.outputs.release_tag }}
-          RELEASE_TITLE: ${{ steps.publish_release.outputs.release_title }}
-        run: |
-          set -euo pipefail
-          if [ "$VERIFY_OUTCOME" != "success" ]; then
-            echo "::error::APK build or verification failed; release was not published."
-            exit 0
-          fi
-          if [ "$RELEASE_OUTCOME" = "success" ]; then
-            DIRECT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/app-debug.apk"
-            RELEASE_URL="$(gh release view "$RELEASE_TAG" --json url -q .url)"
-            echo "DIRECT APK DOWNLOAD: $DIRECT_URL"
-            {
-              echo "### DIRECT APK DOWNLOAD"
-              echo ""
-              echo "$DIRECT_URL"
-              echo ""
-              echo "- **Release Tag:** \`$RELEASE_TAG\`"
-              echo "- **Release Page:** $RELEASE_URL"
-              echo "- **Backup Artifact:** \`app-debug-apk\`"
-            } >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "::warning::Release failed. Backup artifact 'app-debug-apk' is available."
-          fi
+          if-no-files-found
