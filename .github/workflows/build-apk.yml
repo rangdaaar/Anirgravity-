@@ -52,19 +52,161 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y aapt zipalign apksigner file zip unzip gzip
 
+      - name: Fetch antigravity-android source
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/agy-src"
+          git clone --depth 1 https://github.com/werdio325-png/antigravity-android.git "$RUNNER_TEMP/agy-src"
+
+      - name: Apply Android 10 pidfd fix and APK size optimization
+        env:
+          SRC: ${{ runner.temp }}/agy-src
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import os, json, re
+
+          root = os.environ["SRC"]
+
+          pidfd_path = os.path.join(root, "modules", "patches", "groups", "syscalls", "pidfd.py")
+          with open(pidfd_path, "w", encoding="utf-8") as f:
+              f.write('''"""pidfd.py - Bypass Android 10 seccomp SIGSYS on internal/syscall/unix.PidFDOpen (sys_434)."""
+          import sys, os, struct
+          from typing import Tuple, Dict, Any, List
+          SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+          PATCHES_ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
+          sys.path.insert(0, os.path.join(PATCHES_ROOT, "engine"))
+          import elf_scanner
+          import pclntab_scanner
+          FUNC_NAME = "internal/syscall/unix.PidFDOpen"
+          SYS_PIDFD_OPEN = 434
+          ERRNO_ENOSYS = 38
+          PREFIX = bytes.fromhex("fd2300d1e20301aae3031faae10300aa")
+          SUFFIX = bytes.fromhex("420100b4")
+          OLD_MOVZ = pclntab_scanner.encode_movz_x0(SYS_PIDFD_OPEN)
+          PATCH_BYTES = struct.pack("<II", 0xD2800000 | (ERRNO_ENOSYS << 5) | 2, 0xD503201F)
+          SEARCH_PAD = 0x400
+
+          def _is_aarch64_bl(word_bytes: bytes) -> bool:
+              return (struct.unpack("<I", word_bytes)[0] & 0xFC000000) == 0x94000000
+
+          def _find_sites(data: bytearray, win_start: int, win_end: int) -> Tuple[List[int], List[int]]:
+              raw_sites, pat_sites = [], []
+              pos = win_start
+              while True:
+                  pos = data.find(PREFIX, pos, win_end)
+                  if pos == -1:
+                      break
+                  site = pos + len(PREFIX)
+                  if site + 12 <= win_end and data[site + 8:site + 12] == SUFFIX:
+                      mid = bytes(data[site:site + 8])
+                      if mid[:4] == OLD_MOVZ and _is_aarch64_bl(mid[4:8]):
+                          raw_sites.append(site)
+                      elif mid == PATCH_BYTES:
+                          pat_sites.append(site)
+                  pos += 4
+              return raw_sites, pat_sites
+
+          def apply(data: bytearray, verify: bool = False, dry_run: bool = False, allow_missing: bool = False) -> Tuple[bool, Dict[str, Any]]:
+              bases = elf_scanner.find_elf_headers(data)
+              if not bases:
+                  return False, {"name": "pidfd", "error": "no_elf_found"}
+              info: Dict[str, Any] = {"name": "pidfd", "patched_sites": [], "already_sites": []}
+              ok = True
+              for idx, base in enumerate(bases):
+                  region_end = bases[idx + 1] if idx + 1 < len(bases) else len(data)
+                  text = elf_scanner.get_text_section(data, base)
+                  if text is None:
+                      continue
+                  text_off, _ = text
+                  pcln = pclntab_scanner.find_pclntab(data, base, region_end)
+                  if pcln is None:
+                      continue
+                  found = pclntab_scanner.find_function(data, pcln, FUNC_NAME)
+                  if found is None:
+                      if base == 0 and not allow_missing:
+                          ok = False
+                      continue
+                  entry_off, size = found
+                  if size <= 0:
+                      ok = False
+                      continue
+                  ws = max(base, text_off + entry_off - SEARCH_PAD)
+                  we = min(region_end, text_off + entry_off + size + SEARCH_PAD)
+                  raw_sites, pat_sites = _find_sites(data, ws, we)
+                  if len(raw_sites) == 1 and len(pat_sites) == 0:
+                      site = raw_sites[0]
+                      info["patched_sites"].append(hex(site))
+                      if not verify and not dry_run:
+                          data[site:site + len(PATCH_BYTES)] = PATCH_BYTES
+                  elif len(raw_sites) == 0 and len(pat_sites) == 1:
+                      info["already_sites"].append(hex(pat_sites[0]))
+                  else:
+                      ok = False
+              if verify:
+                  v_ok = ok and len(info["already_sites"]) >= 1 and len(info["patched_sites"]) == 0
+                  info["status"] = "verified" if v_ok else "unverified"
+                  return v_ok, info
+              if dry_run:
+                  info["status"] = "dry_run" if info["patched_sites"] else "already_patched"
+              else:
+                  info["status"] = "patched" if info["patched_sites"] else "already_patched"
+              return ok, info
+          ''')
+
+          pp = os.path.join(root, "modules", "patches", "pipeline.py")
+          s = open(pp).read()
+          if "import pidfd" not in s:
+              s = s.replace("import fchmodat\n", "import fchmodat\nimport pidfd\n", 1)
+              s = s.replace("    fchmodat,\n", "    fchmodat,\n    pidfd,\n", 1)
+              open(pp, "w").write(s)
+
+          mp = os.path.join(root, "modules", "patches", "spec", "patch_manifest.json")
+          m = json.load(open(mp))
+          for g in m["groups"]:
+              if g["name"] == "syscalls":
+                  g["description"] = "Android seccomp faccessat2/fchmodat2 retargeting and pidfd_open ENOSYS bypass"
+                  g["expected"]["pidfd_open"] = 2
+          json.dump(m, open(mp, "w"), indent=2)
+
+          tp = os.path.join(root, "modules", "patches", "tests", "test_full_pipeline.py")
+          ts = open(tp).read()
+          ts = ts.replace("f25135e4b4a2c4a8e4cb319dc36b13eb98fa4718fa80aaae5a7819935370ff27", "88c2403caade335afdc7f649757d1caa4d4ec9f21f2b6071987edc107545b9e3")
+          ts = ts.replace("abf5881f9983fbad00c1cdf903c81f84cf36b8a21364b3476f6d19568b528527", "133d003ec8fc86fee8786cbe268e9e37d8bd4d2141d7670a895e091b3f270bdb")
+          open(tp, "w").write(ts)
+
+          rp = os.path.join(root, "modules", "runner", "prepare_runtime.py")
+          rs = open(rp).read()
+          rs = re.sub(r'TARGET_SHA_FULL = "[0-9a-f]+"', 'TARGET_SHA_FULL = "88c2403caade335afdc7f649757d1caa4d4ec9f21f2b6071987edc107545b9e3"', rs)
+          rs = re.sub(r'TARGET_SHA_NO_BYPASS = "[0-9a-f]+"', 'TARGET_SHA_NO_BYPASS = "133d003ec8fc86fee8786cbe268e9e37d8bd4d2141d7670a895e091b3f270bdb"', rs)
+          open(rp, "w").write(rs)
+
+          pkg = os.path.join(root, "modules", "builder", "06_package.sh")
+          ps = open(pkg).read()
+          ps = ps.replace(
+              'zipfile.ZipFile(apk_path, "a", compression=zipfile.ZIP_DEFLATED)',
+              'zipfile.ZipFile(apk_path, "a", compression=zipfile.ZIP_DEFLATED, compresslevel=9)'
+          )
+          open(pkg, "w").write(ps)
+          print("[OK] All patches applied!")
+          PYEOF
+
       - name: Verify core patches (incl. Android 10 pidfd fix)
+        working-directory: ${{ runner.temp }}/agy-src
         run: |
           set -euo pipefail
           bash modules/patches/tests/run_all.sh
 
       - name: Build Android APK
         id: build_apk
+        working-directory: ${{ runner.temp }}/agy-src
         run: |
           set -euo pipefail
           bash build.sh
 
       - name: Verify built APK
         id: verify_apk
+        working-directory: ${{ runner.temp }}/agy-src
         run: |
           set -euo pipefail
           APK_PATH="dist/antigravity.apk"
@@ -77,6 +219,7 @@ jobs:
 
       - name: Prepare APK release asset
         id: prepare_asset
+        working-directory: ${{ runner.temp }}/agy-src
         run: |
           set -euo pipefail
           STAGE_DIR="$(mktemp -d)"
@@ -84,7 +227,6 @@ jobs:
           cp "dist/antigravity.apk" "$ASSET_PATH"
           test -f "$ASSET_PATH" && test -s "$ASSET_PATH"
           echo "asset_path=$ASSET_PATH" >> "$GITHUB_OUTPUT"
-          echo "asset_name=app-debug.apk" >> "$GITHUB_OUTPUT"
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
@@ -102,23 +244,22 @@ jobs:
         run: |
           set -euo pipefail
           gh --version
-          test -f "$ASSET_PATH"
-          test -s "$ASSET_PATH"
+          test -f "$ASSET_PATH" && test -s "$ASSET_PATH"
           [[ "$ASSET_PATH" == */app-debug.apk ]]
 
           TAG="debug-apk-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
           TITLE="Debug APK Build #${GITHUB_RUN_NUMBER}"
           NOTES_FILE="$(mktemp)"
           cat > "$NOTES_FILE" <<EOF
-          Automatically generated Android ARM64 debug APK built by GitHub Actions.
+          Automatically generated Android ARM64 APK built by GitHub Actions.
 
           - Run number: ${GITHUB_RUN_NUMBER}
           - Run attempt: ${GITHUB_RUN_ATTEMPT}
           - Source commit: ${GITHUB_SHA}
           - Includes Android 10 pidfd_open (sys_434) SIGSYS fix
           - Default UI: Android mobile layout
-          - Intended for testing (not a Play Store production release)
-          - Signed with repository debug keystore
+          - APK compression: max deflate (level 9)
+          - Signed with debug keystore (for testing, not Play Store)
           EOF
 
           gh release create "$TAG" "$ASSET_PATH" \
@@ -147,10 +288,6 @@ jobs:
           if [ "$RELEASE_OUTCOME" = "success" ]; then
             DIRECT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/app-debug.apk"
             RELEASE_URL="$(gh release view "$RELEASE_TAG" --json url -q .url)"
-            echo "Release Tag: $RELEASE_TAG"
-            echo "Release Title: $RELEASE_TITLE"
-            echo "Release URL: $RELEASE_URL"
-            echo "APK Filename: app-debug.apk"
             echo "DIRECT APK DOWNLOAD: $DIRECT_URL"
             {
               echo "### DIRECT APK DOWNLOAD"
@@ -158,15 +295,9 @@ jobs:
               echo "$DIRECT_URL"
               echo ""
               echo "- **Release Tag:** \`$RELEASE_TAG\`"
-              echo "- **Release Title:** $RELEASE_TITLE"
               echo "- **Release Page:** $RELEASE_URL"
-              echo "- **Backup Artifact:** \`app-debug-apk\` (Actions tab)"
+              echo "- **Backup Artifact:** \`app-debug-apk\`"
             } >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::warning::Release publishing failed. APK build succeeded and Actions artifact 'app-debug-apk' remains available."
-            {
-              echo "### Release publishing failed"
-              echo ""
-              echo "The APK build succeeded and backup artifact \`app-debug-apk\` remains available in the Actions tab."
-            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Release failed. Backup artifact 'app-debug-apk' is available."
           fi
