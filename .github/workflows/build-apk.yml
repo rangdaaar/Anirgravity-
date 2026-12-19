@@ -26,142 +26,149 @@ jobs:
           python3 - <<'PY'
           import os, re, glob
           R = "/tmp/ag"
-          open(f"{R}/modules/patches/groups/syscalls/pidfd.py", "w").write('''"""pidfd.py - Disables pidfd_open (sys_434) with ENOSYS for Android 10."""
-          import os, sys, struct
-          ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-          sys.path.insert(0, os.path.join(ROOT, "engine"))
-          import elf_scanner, pclntab_scanner
-          FN = "internal/syscall/unix.PidFDOpen"
-          PF = bytes.fromhex("fd2300d1e20301aae3031faae10300aa")
-          SF = bytes.fromhex("420100b4")
-          OM = pclntab_scanner.encode_movz_x0(434)
-          PB = struct.pack("<II", 0xD2800000 | (38 << 5) | 2, 0xD503201F)
-          def _find(d, s, e):
-              raw, pat, p = [], [], s
-              while (p := d.find(PF, p, e)) != -1:
-                  st = p + len(PF)
-                  if st + 12 <= e and d[st + 8:st + 12] == SF:
-                      mid = bytes(d[st:st + 8])
-                      if mid[:4] == OM and (struct.unpack("<I", mid[4:8])[0] & 0xFC000000) == 0x94000000: raw.append(st)
-                      elif mid == PB: pat.append(st)
-                  p += 4
-              return raw, pat
-          def apply(data, verify=False, dry_run=False, allow_missing=False):
-              bases = elf_scanner.find_elf_headers(data)
-              if not bases: return False, {"name": "pidfd", "error": "no_elf_found"}
-              info, ok = {"name": "pidfd", "patched_sites": [], "already_sites": []}, True
-              for i, b in enumerate(bases):
-                  end = bases[i + 1] if i + 1 < len(bases) else len(data)
-                  t = elf_scanner.get_text_section(data, b)
-                  if not t: continue
-                  pc = pclntab_scanner.find_pclntab(data, b, end)
-                  if not pc: continue
-                  fn = pclntab_scanner.find_function(data, pc, FN)
-                  if not fn:
-                      if b == 0 and not allow_missing: ok = False
-                      continue
-                  eo, sz = fn
-                  if sz <= 0: ok = False; continue
-                  raw, pat = _find(data, max(b, t[0] + eo - 0x400), min(end, t[0] + eo + sz + 0x400))
-                  if len(raw) == 1 and not pat:
-                      info["patched_sites"].append(hex(raw[0]))
-                      if not verify and not dry_run: data[raw[0]:raw[0] + 8] = PB
-                  elif not raw and len(pat) == 1: info["already_sites"].append(hex(pat[0]))
-                  else: ok = False
-              if verify:
-                  v = ok and len(info["already_sites"]) >= 1 and not info["patched_sites"]
-                  info["status"] = "verified" if v else "unverified"
-                  return v, info
-              info["status"] = ("dry_run" if dry_run else "patched") if info["patched_sites"] else "already_patched"
-              return ok, info
-          ''')
-          open(f"{R}/modules/patches/groups/sigill/sigill_cpp.py", "w").write('''"""sigill_cpp.py - Neutralizes C++ direct svc #0 rt_sigaction(SIGILL=4)."""
-          PF = bytes.fromhex("80008052e2031faa030180520081c13dc8108052605b803d")
-          RAW, PAT = bytes.fromhex("010000d4"), bytes.fromhex("e0031faa")
-          def _fa(d, n):
-              o, p = [], 0
-              while (p := d.find(n, p)) != -1: o.append(p); p += 4
-              return o
-          def apply(data, verify=False, dry_run=False, allow_missing=False):
-              raw, pat = _fa(data, PF + RAW), _fa(data, PF + PAT)
-              info = {"name": "sigill_cpp", "raw": [hex(x) for x in raw], "patched": [hex(x) for x in pat]}
-              if not raw and not pat:
-                  info["status"] = "skipped_missing" if allow_missing else "missing_signature"
-                  return allow_missing, info
-              if len(raw) + len(pat) != 1:
-                  info["status"] = f"unexpected_count_{len(raw)+len(pat)}"; return False, info
-              if verify:
-                  ok = (not raw and len(pat) == 1)
-                  info["status"] = "verified" if ok else "unverified"; return ok, info
-              if not raw: info["status"] = "already_patched"; return True, info
-              if not dry_run: data[raw[0]+len(PF):raw[0]+len(PF)+4] = PAT; info["status"] = "patched"
-              else: info["status"] = "dry_run"
-              return True, info
-          ''')
+          open(f"{R}/modules/patches/groups/syscalls/pidfd.py", "w").write(
+          '"""pidfd.py - Disables pidfd_open (sys_434) with ENOSYS."""\n'
+          'import os, sys, struct\n'
+          'sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "engine"))\n'
+          'import elf_scanner, pclntab_scanner\n'
+          'PF, SF, OM = bytes.fromhex("fd2300d1e20301aae3031faae10300aa"), bytes.fromhex("420100b4"), pclntab_scanner.encode_movz_x0(434)\n'
+          'PB = struct.pack("<II", 0xD2800000 | (38 << 5) | 2, 0xD503201F)\n'
+          'def apply(data, verify=False, dry_run=False, allow_missing=False):\n'
+          '    bases = elf_scanner.find_elf_headers(data)\n'
+          '    if not bases: return False, {"name": "pidfd", "error": "no_elf"}\n'
+          '    info, ok = {"name": "pidfd", "patched_sites": [], "already_sites": []}, True\n'
+          '    for i, b in enumerate(bases):\n'
+          '        end = bases[i+1] if i+1 < len(bases) else len(data)\n'
+          '        t = elf_scanner.get_text_section(data, b)\n'
+          '        if not t: continue\n'
+          '        pc = pclntab_scanner.find_pclntab(data, b, end)\n'
+          '        if not pc: continue\n'
+          '        fn = pclntab_scanner.find_function(data, pc, "internal/syscall/unix.PidFDOpen")\n'
+          '        if not fn:\n'
+          '            if b == 0 and not allow_missing: ok = False\n'
+          '            continue\n'
+          '        s, e = max(b, t[0]+fn[0]-0x400), min(end, t[0]+fn[0]+fn[1]+0x400)\n'
+          '        raw, pat, p = [], [], s\n'
+          '        while (p := data.find(PF, p, e)) != -1:\n'
+          '            st = p + len(PF)\n'
+          '            if st + 12 <= e and data[st+8:st+12] == SF:\n'
+          '                mid = bytes(data[st:st+8])\n'
+          '                if mid[:4] == OM and (struct.unpack("<I", mid[4:8])[0] & 0xFC000000) == 0x94000000: raw.append(st)\n'
+          '                elif mid == PB: pat.append(st)\n'
+          '            p += 4\n'
+          '        if len(raw) == 1 and not pat:\n'
+          '            info["patched_sites"].append(hex(raw[0]))\n'
+          '            if not verify and not dry_run: data[raw[0]:raw[0]+8] = PB\n'
+          '        elif not raw and len(pat) == 1: info["already_sites"].append(hex(pat[0]))\n'
+          '        else: ok = False\n'
+          '    if verify:\n'
+          '        v = ok and len(info["already_sites"]) >= 1 and not info["patched_sites"]\n'
+          '        info["status"] = "verified" if v else "unverified"; return v, info\n'
+          '    info["status"] = ("dry_run" if dry_run else "patched") if info["patched_sites"] else "already_patched"\n'
+          '    return ok, info\n')
+          open(f"{R}/modules/patches/groups/sigill/sigill_cpp.py", "w").write(
+          '"""sigill_cpp.py - Neutralizes C++ direct svc #0 rt_sigaction(SIGILL=4)."""\n'
+          'PF, RAW, PAT = bytes.fromhex("80008052e2031faa030180520081c13dc8108052605b803d"), bytes.fromhex("010000d4"), bytes.fromhex("e0031faa")\n'
+          'def _fa(d, n):\n'
+          '    o, p = [], 0\n'
+          '    while (p := d.find(n, p)) != -1: o.append(p); p += 4\n'
+          '    return o\n'
+          'def apply(data, verify=False, dry_run=False, allow_missing=False):\n'
+          '    raw, pat = _fa(data, PF+RAW), _fa(data, PF+PAT)\n'
+          '    info = {"name": "sigill_cpp", "raw": [hex(x) for x in raw], "patched": [hex(x) for x in pat]}\n'
+          '    if not raw and not pat:\n'
+          '        info["status"] = "skipped_missing" if allow_missing else "missing_signature"; return allow_missing, info\n'
+          '    if len(raw)+len(pat) != 1:\n'
+          '        info["status"] = "unexpected_count"; return False, info\n'
+          '    if verify:\n'
+          '        ok = (not raw and len(pat) == 1); info["status"] = "verified" if ok else "unverified"; return ok, info\n'
+          '    if not raw: info["status"] = "already_patched"; return True, info\n'
+          '    if not dry_run: data[raw[0]+len(PF):raw[0]+len(PF)+4] = PAT; info["status"] = "patched"\n'
+          '    else: info["status"] = "dry_run"\n'
+          '    return True, info\n')
           pp = f"{R}/modules/patches/pipeline.py"
           s = open(pp).read()
-          s = s.replace("import fchmodat\n", "import fchmodat\nimport pidfd\n", 1)
-          s = s.replace("import sigill_handler\n", "import sigill_handler\nimport sigill_cpp\n", 1)
-          s = s.replace("    fchmodat,\n", "    fchmodat,\n    pidfd,\n", 1)
-          s = s.replace("    sigill_handler,\n", "    sigill_handler,\n    sigill_cpp,\n", 1)
+          s = s.replace("import fchmodat\n", "import fchmodat\nimport pidfd\n", 1).replace("import sigill_handler\n", "import sigill_handler\nimport sigill_cpp\n", 1)
+          s = s.replace("    fchmodat,\n", "    fchmodat,\n    pidfd,\n", 1).replace("    sigill_handler,\n", "    sigill_handler,\n    sigill_cpp,\n", 1)
           open(pp, "w").write(s)
           mp = f"{R}/modules/patches/spec/patch_manifest.json"
           open(mp, "w").write(open(mp).read().replace('"fchmodat2": 1', '"fchmodat2": 1,\n        "pidfd_open": 2', 1))
-          SF = "170d152ccb768b9962136d46f6e470acf87b4fa74851f2994772b4f4fae1fbf3"
-          SN = "13d77f0d449169a4ef4592355641cd0131298cf51818490625f3daf3e9f2a400"
-          for f, k1, k2 in [
-              (f"{R}/modules/patches/tests/test_full_pipeline.py", "EXPECTED_FINAL_SHA", "EXPECTED_NO_GATES_SHA"),
-              (f"{R}/modules/runner/prepare_runtime.py", "TARGET_SHA_FULL", "TARGET_SHA_NO_BYPASS"),
-          ]:
-              s = open(f).read()
-              s = re.sub(rf'{k1} = "[0-9a-f]{{64}}"', f'{k1} = "{SF}"', s)
-              s = re.sub(rf'{k2} = "[0-9a-f]{{64}}"', f'{k2} = "{SN}"', s)
-              open(f, "w").write(s)
+          SF, SN = "170d152ccb768b9962136d46f6e470acf87b4fa74851f2994772b4f4fae1fbf3", "13d77f0d449169a4ef4592355641cd0131298cf51818490625f3daf3e9f2a400"
+          for f, k1, k2 in [(f"{R}/modules/patches/tests/test_full_pipeline.py", "EXPECTED_FINAL_SHA", "EXPECTED_NO_GATES_SHA"), (f"{R}/modules/runner/prepare_runtime.py", "TARGET_SHA_FULL", "TARGET_SHA_NO_BYPASS")]:
+              t = open(f).read()
+              open(f, "w").write(re.sub(rf'{k2} = "[0-9a-f]{{64}}"', f'{k2} = "{SN}"', re.sub(rf'{k1} = "[0-9a-f]{{64}}"', f'{k1} = "{SF}"', t)))
           p6 = glob.glob(f"{R}/modules/builder/**/06_package.sh", recursive=True)[0]
-          open(p6, "w").write(open(p6).read().replace('zipfile.ZipFile(      '                Thread streamer = new Thread(() -> streamLog(proc, streamWriter), "CoreStreamThread");\n                streamer.setDaemon(true);\n                streamer.start();',
-              '                Thread streamer = new Thread(() -> streamLog(proc, streamWriter), "CoreStreamThread");\n                streamer.setDaemon(true);\n                streamerRef = streamer;\n                streamer.start();',
-              1
-          )
-          cps = cps.replace(
-              '                try {\n                    proc.waitFor();\n                } catch (InterruptedException ie) {\n                    Thread.currentThread().interrupt();\n                }',
-              '                try {\n                    proc.waitFor();\n                } catch (InterruptedException ie) {\n                    Thread.currentThread().interrupt();\n                }\n                try {\n                    streamer.join(1500);\n                } catch (InterruptedException ignored) {\n                }',
-              1
-          )
-          cps = cps.replace(
-              '                ProcessUtils.sleep(200);\n                String lastLogs = getLastLinesFromLog(appContext.getFilesDir(), 10);',
-              '                Thread s = streamerRef;\n                if (s != null) {\n                    try {\n                        s.join(1500);\n                    } catch (InterruptedException ignored) {\n                    }\n                }\n                ProcessUtils.sleep(200);\n                String lastLogs = getLastLinesFromLog(appContext.getFilesDir(), 15);',
-              1
-          )
-          open(cps_p, "w").write(cps)
-
-          # 3. LogExporter.java: show logs/last_sigill.txt in diagnostics
-          le_p = os.path.join(root, "app", "src", "main", "java", "com", "agy", "ui", "splash", "LogExporter.java")
-          le = open(le_p).read()
-          le_old = '        sb.append("\\n=== Core Log (files/logs/core.log) ===\\n");'
-          le_new = (
-              '        if (context != null) {\n'
-              '            File sigillFile = new File(context.getFilesDir(), "logs/last_sigill.txt");\n'
-              '            if (sigillFile.isFile() && sigillFile.length() > 0) {\n'
-              '                sb.append("\\n=== Last SIGILL (files/logs/last_sigill.txt) ===\\n");\n'
-              '                try (FileInputStream sfis = new FileInputStream(sigillFile)) {\n'
-              '                    byte[] sbuf = new byte[(int) Math.min(sigillFile.length(), 4096)];\n'
-              '                    int sn = sfis.read(sbuf);\n'
-              '                    if (sn > 0) {\n'
-              '                        sb.append(new String(sbuf, 0, sn, UTF8));\n'
-              '                    }\n'
-              '                } catch (Exception ignored) {\n'
-              '                }\n'
-              '            }\n'
-              '        }\n'
-              '        sb.append("\\n=== Core Log (files/logs/core.log) ===\\n");'
-          )
-          assert le_old in le
-          open(le_p, "w").write(le.replace(le_old, le_new, 1))
-
-          # 4. MainActivity.java: ask Android Storage permission at most once
-          ma_p = os.path.join(root, "app", "src", "main", "java", "com", "agy", "ui", "MainActivity.java")
-          ma = open(ma_p).read()
-          ma_old = "    private void requestStoragePermissions() {"
+          open(p6, "w").write(open(p6).read().replace('compression=zipfile.ZIP_DEFLATED)', 'compression=zipfile.ZIP_DEFLATED, compresslevel=9)', 1))
+          cp = f"{R}/app/src/main/java/com/agy/core/CoreProcessSupervisor.java"
+          cs = open(cp).read()
+          cs = cs.replace("                if (stopping) {\n                    break;\n                }\n\n                int code = ProcessUtils.exitCode(proc);", "                try { streamer.join(1500); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }\n                if (stopping) {\n                    break;\n                }\n\n                int code = ProcessUtils.exitCode(proc);", 1)
+          cs = cs.replace("                String tail = getLastLinesFromLog(appContext.getFilesDir(), 15);", '                String tail = getLastLinesFromLog(appContext.getFilesDir(), 15);\n                java.io.File sigFile = new java.io.File(appContext.getFilesDir(), "logs/last_sigill.txt");\n                if (sigFile.isFile() && sigFile.length() > 0 && code == 132) { try (BufferedReader sbr = new BufferedReader(new java.io.FileReader(sigFile))) { String sl = sbr.readLine(); if (sl != null && !sl.isEmpty()) tail = (tail.isEmpty() ? "" : tail + "\\n") + "[SIGILL] " + sl; } catch (Exception ignored) {} }', 1)
+          open(cp, "w").write(cs)
+          lp = f"{R}/app/src/main/java/com/agy/ui/splash/LogExporter.java"
+          ls = open(lp).read()
+          anc = "        return sb.toString();\n    }\n\n    public static void copyToClipboard"
+          ins = '        File sigillFile = new File(context.getFilesDir(), "logs/last_sigill.txt");\n        if (sigillFile.exists() && sigillFile.length() > 0) { sb.append("\\n=== Last SIGILL (files/logs/last_sigill.txt) ===\\n"); try (BufferedReader sbr = new BufferedReader(new InputStreamReader(new FileInputStream(sigillFile), UTF8))) { String line; while ((line = sbr.readLine()) != null) sb.append(line).append("\\n"); } catch (Exception e) { sb.append("Error: ").append(e.getMessage()).append("\\n"); } }\n'
+          assert anc in ls
+          open(lp, "w").write(ls.replace(anc, ins + anc, 1))
+          ma = f"{R}/app/src/main/java/com/agy/ui/MainActivity.java"
+          open(ma, "w").write(open(ma).read().replace("    private void requestStoragePermissions() {\n", '    private void requestStoragePermissions() {\n        android.content.SharedPreferences sp = getSharedPreferences("agy_prefs", MODE_PRIVATE);\n        if (sp.getBoolean("storage_perm_asked", false)) return;\n        sp.edit().putBoolean("storage_perm_asked", true).apply();\n', 1))
+          lc = f"{R}/env/liblse_compat/liblse_compat.c"
+          lcs = open(lc).read()
+          lcs = lcs.replace("#include <dlfcn.h>\n", "#include <dlfcn.h>\n#include <fcntl.h>\n#include <stdlib.h>\n", 1)
+          lcs = lcs.replace("static bool lse_handler_installed = false;\n", 'static bool lse_handler_installed = false;\nstatic char g_sigill_path[512] = "logs/last_sigill.txt";\n', 1)
+          old_sh = lcs[lcs.index("static void sigill_handler("):lcs.index("\nint sigaction(")]
+          new_sh = '''static bool emulate_crc32(ucontext_t *uc, uint32_t insn) {
+              if ((insn & 0x7fe0e000) != 0x1ac04000) return false;
+              unsigned sf = (insn >> 31) & 1, c = (insn >> 12) & 1, sz = (insn >> 10) & 3;
+              if (sf == 1 && sz != 3) return false;
+              uint32_t crc = (uint32_t)get_reg(uc, (insn >> 5) & 0x1F, false);
+              uint64_t val = get_reg(uc, (insn >> 16) & 0x1F, false);
+              uint32_t poly = c ? 0x82F63B78U : 0xEDB88320U;
+              for (int i = 0; i < (1 << sz); i++) { crc ^= (uint32_t)((val >> (i * 8)) & 0xFFU); for (int b = 0; b < 8; b++) crc = (crc & 1U) ? ((crc >> 1) ^ poly) : (crc >> 1); }
+              set_reg(uc, insn & 0x1F, crc, 2); return true;
+          }
+          static bool emulate_hint_nop(uint32_t insn) {
+              return insn == 0xD50330FF || insn == 0xD503221F || insn == 0xD503229F || insn == 0xD503223F || insn == 0xD503309F || insn == 0xD503233F || insn == 0xD50323BF || insn == 0xD50320FF || (insn & 0xFFFFFF3F) == 0xD503241F;
+          }
+          static void hex_to_buf(char *o, uint64_t v) { o[0] = '0'; o[1] = 'x'; for (int i = 15; i >= 0; i--) { int n = (int)((v >> (i * 4)) & 0xF); o[2 + (15 - i)] = (char)(n < 10 ? ('0' + n) : ('a' + n - 10)); } }
+          static void sigill_handler(int sig, siginfo_t *info, void *ucontext) {
+              ucontext_t *uc = (ucontext_t *)ucontext; uintptr_t pc = uc->uc_mcontext.pc; uint32_t insn = (pc >= 4096) ? *(uint32_t *)pc : 0;
+              if (emulate_lse(uc, insn) || emulate_crc32(uc, insn) || emulate_dotprod(uc, insn) || emulate_rdm(uc, insn) || emulate_fcma(uc, insn) || emulate_hint_nop(insn)) { uc->uc_mcontext.pc += 4; return; }
+              char msg[128]; memcpy(msg, "PC=", 3); hex_to_buf(msg+3, (uint64_t)pc); memcpy(msg+21, " INSN=", 6); hex_to_buf(msg+27, (uint64_t)insn); memcpy(msg+45, " SI_CODE=", 9); hex_to_buf(msg+54, (uint64_t)(int64_t)(info ? info->si_code : -99)); memcpy(msg+72, " LR=", 4); hex_to_buf(msg+76, (uint64_t)uc->uc_mcontext.regs[30]); memcpy(msg+94, " SP=", 4); hex_to_buf(msg+98, (uint64_t)uc->uc_mcontext.sp); msg[116] = '\\n';
+              log_raw("[lse_compat] FATAL: unhandled SIGILL "); write(2, msg, 117);
+              int fd = open(g_sigill_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (fd >= 0) { write(fd, msg, 117); fsync(fd); close(fd); } fsync(2);
+              if (old_sigill_act.sa_flags & SA_SIGINFO) { if (old_sigill_act.sa_sigaction) { old_sigill_act.sa_sigaction(sig, info, ucontext); return; } }
+              else if (old_sigill_act.sa_handler) { if (old_sigill_act.sa_handler == SIG_IGN) return; if (old_sigill_act.sa_handler != SIG_DFL) { old_sigill_act.sa_handler(sig); return; } }
+              struct kernel_sigaction dfl; memset(&dfl, 0, sizeof(dfl)); dfl.k_handler = (void (*)(int, siginfo_t *, void *))SIG_DFL; raw_rt_sigaction(SIGILL, &dfl, NULL);
+          }
+          '''
+          lcs = lcs.replace(old_sh, new_sh, 1).replace("    ksa.sa_flags = SA_SIGINFO | SA_NODEFER;\n", "    ksa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;\n", 1)
+          lcs = lcs.replace('    log_raw("[lse_compat] INIT: installing kernel SIGILL handler\\n");\n', '    const char *home = getenv("HOME"); if (home && home[0] == \'/\') { size_t hl = strlen(home), sl = strlen("/logs/last_sigill.txt"); if (hl+sl+1 < sizeof(g_sigill_path)) { memcpy(g_sigill_path, home, hl); memcpy(g_sigill_path+hl, "/logs/last_sigill.txt", sl+1); } }\n    log_raw("[lse_compat] INIT: installing kernel SIGILL handler\\n");\n', 1)
+          lcs = lcs.replace("[lse_compat] SUCCESS: SIGILL handler active in Linux kernel", "[lse_compat] SUCCESS: SIGILL handler active (v4 + crc32 + sigill_cpp)", 1)
+          open(lc, "w").write(lcs)
+          print("[OK] v4 patches applied!")
+          PY
+      - name: Rebuild liblse_compat.so (pure ARMv8.0-A)
+        run: |
+          aarch64-linux-gnu-gcc -march=armv8-a -mno-outline-atomics -O2 -Wall -fPIC -shared \
+            /tmp/ag/env/liblse_compat/liblse_compat.c -o /tmp/ag/modules/core/glibc/liblse_compat.so -ldl
+          cp /tmp/ag/modules/core/glibc/liblse_compat.so /tmp/ag/env/liblse_compat/liblse_compat.so
+      - name: Verify patches
+        run: bash /tmp/ag/modules/patches/tests/run_all.sh
+      - name: Build APK
+        working-directory: /tmp/ag
+        run: bash build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: /tmp/ag/out/app-debug.apk
+          if-no-files-found: error
+      - name: Publish latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="debug-apk-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" /tmp/ag/out/app-debug.apk --latest --title "Debug APK Build #${GITHUB_RUN_NUMBER}" --notes "v4: sigill_cpp + CRC32/CRC32C + absolute last_sigill.txt + pidfd ENOSYS" ma_old = "    private void requestStoragePermissions() {"
           ma_new = (
               '    private void requestStoragePermissions() {\n'
               '        android.content.SharedPreferences prefs = getSharedPreferences("agy_prefs", MODE_PRIVATE);\n'
